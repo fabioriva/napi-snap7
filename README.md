@@ -25,6 +25,31 @@ All the I/O functions in the module have synchronous, callback, and promise-base
 
 Prebuilt binaries shipped with [prebuildify](https://github.com/prebuild/prebuildify).
 
+### Connection
+
+`Connect([callback])` and `ConnectTo(address, rack, slot[, callback])` run on the thread pool when given a callback,
+as the I/O functions, so that the event loop keeps running while the PLC does not answer (up to the ping timeout for
+an unreachable host). The callback gets the error code, or nothing once connected, as in node-snap7. Without a
+callback they stay synchronous and return the result code.
+
+```js
+client.ConnectTo('192.168.0.1', 0, 1, (err) => {
+  if (err) return console.log(client.ErrorText(err));
+  console.log('connected', client.Connected());
+});
+```
+
+### Parameters and constants
+
+`SetParam(paramNumber, value)` and `GetParam(paramNumber)`, as in node-snap7, for `RemotePort`, `PingTimeout`,
+`SendTimeout`, `RecvTimeout`, `SrcRef`, `DstRef`, `SrcTSap` and `PDURequest`. The constants of node-snap7 are on the
+instances: `client.S7AreaDB`, `client.S7WLWord`, `client.CONNTYPE_BASIC`, `client.RemotePort`...
+
+```js
+client.SetParam(client.RemotePort, 1102);
+client.SetParam(client.PingTimeout, 500);
+```
+
 ## Acknowledgements
 
 Davide Nardella for creating Snap7 and Mathias Küsel for creating node-snap7

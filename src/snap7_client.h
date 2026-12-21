@@ -31,6 +31,8 @@ public:
     Napi::Value DBWrite(const Napi::CallbackInfo &info);
     // Utility functions
     Napi::Value GetConnected(const Napi::CallbackInfo &info);
+    Napi::Value SetParam(const Napi::CallbackInfo &info);
+    Napi::Value GetParam(const Napi::CallbackInfo &info);
     Napi::Value GetLastError(const Napi::CallbackInfo &info);
     Napi::Value ErrorText(const Napi::CallbackInfo &info);
     Napi::Value ExecTime(const Napi::CallbackInfo &info);

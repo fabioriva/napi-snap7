@@ -1,6 +1,9 @@
 #ifndef PROMISE_H
 #define PROMISE_H
 
+#include <string>
+#include <vector>
+
 using namespace Napi;
 
 class ReadAreaPromiseWorker : public AsyncWorker
@@ -22,11 +25,11 @@ public:
     void Execute()
     {
         dataLength = Amount * WordSize;
-        dataPtr = new uint8_t[dataLength];
+        data.resize(dataLength);
 
         Client->mutex.lock();
 
-        res = Client->ReadArea(Area, DBNumber, Start, Amount, WordLen, dataPtr);
+        res = Client->ReadArea(Area, DBNumber, Start, Amount, WordLen, data.data());
 
         Client->mutex.unlock();
 
@@ -38,7 +41,7 @@ public:
 
     void OnOK()
     {
-        deferred.Resolve(Buffer<uint8_t>::New(Env(), dataPtr, dataLength));
+        deferred.Resolve(Buffer<uint8_t>::Copy(Env(), data.data(), dataLength));
     }
 
     void OnError(Error const &error)
@@ -58,7 +61,7 @@ private:
     int WordLen;
     int WordSize;
     int res;
-    uint8_t *dataPtr;
+    std::vector<uint8_t> data; // owned by the worker, copied into the Buffer given to JavaScript
     size_t dataLength;
 
     Promise::Deferred deferred;
@@ -67,7 +70,7 @@ private:
 class WriteAreaPromiseWorker : public AsyncWorker
 {
 public:
-    WriteAreaPromiseWorker(Napi::Env &env, TS7Client *Client, int Area, int DBNumber, int Start, int Amount, int WordLen, uint8_t *Buffer)
+    WriteAreaPromiseWorker(Napi::Env &env, TS7Client *Client, int Area, int DBNumber, int Start, int Amount, int WordLen, uint8_t *Buffer, size_t Length)
         : AsyncWorker(env),
           Client(Client),
           Area(Area),
@@ -75,7 +78,7 @@ public:
           Start(Start),
           Amount(Amount),
           WordLen(WordLen),
-          Buffer(Buffer),
+          Data(Buffer, Buffer + Length),
           deferred(Promise::Deferred::New(env)) {}
 
     ~WriteAreaPromiseWorker() {}
@@ -84,7 +87,7 @@ public:
     {
         Client->mutex.lock();
 
-        res = Client->WriteArea(Area, DBNumber, Start, Amount, WordLen, Buffer);
+        res = Client->WriteArea(Area, DBNumber, Start, Amount, WordLen, Data.data());
 
         Client->mutex.unlock();
 
@@ -115,7 +118,7 @@ private:
     int WordLen;
     int WordSize;
     int res;
-    uint8_t *Buffer;
+    std::vector<uint8_t> Data; // copy of the JavaScript buffer: the worker thread never reads JavaScript memory
 
     Promise::Deferred deferred;
 };
@@ -136,11 +139,11 @@ public:
     void Execute()
     {
         dataLength = 1 * WordSize;
-        dataPtr = new uint8_t[dataLength];
+        data.resize(dataLength);
 
         Client->mutex.lock();
 
-        res = Client->DBRead(DBNumber, Start, WordSize, dataPtr);
+        res = Client->DBRead(DBNumber, Start, WordSize, data.data());
 
         Client->mutex.unlock();
 
@@ -152,7 +155,7 @@ public:
 
     void OnOK()
     {
-        deferred.Resolve(Buffer<uint8_t>::New(Env(), dataPtr, dataLength));
+        deferred.Resolve(Buffer<uint8_t>::Copy(Env(), data.data(), dataLength));
     }
 
     void OnError(Error const &error)
@@ -169,7 +172,7 @@ private:
     int Start;
     int WordSize;
     int res;
-    uint8_t *dataPtr;
+    std::vector<uint8_t> data; // owned by the worker, copied into the Buffer given to JavaScript
     size_t dataLength;
 
     Promise::Deferred deferred;
@@ -178,13 +181,13 @@ private:
 class DBWritePromiseWorker : public AsyncWorker
 {
 public:
-    DBWritePromiseWorker(Napi::Env &env, TS7Client *Client, int DBNumber, int Start, int WordSize, uint8_t *Buffer)
+    DBWritePromiseWorker(Napi::Env &env, TS7Client *Client, int DBNumber, int Start, int WordSize, uint8_t *Buffer, size_t Length)
         : AsyncWorker(env),
           Client(Client),
           DBNumber(DBNumber),
           Start(Start),
           WordSize(WordSize),
-          Buffer(Buffer),
+          Data(Buffer, Buffer + Length),
           deferred(Promise::Deferred::New(env)) {}
 
     ~DBWritePromiseWorker() {}
@@ -193,7 +196,7 @@ public:
     {
         Client->mutex.lock();
 
-        res = Client->DBWrite(DBNumber, Start, WordSize, Buffer);
+        res = Client->DBWrite(DBNumber, Start, WordSize, Data.data());
 
         Client->mutex.unlock();
 
@@ -221,7 +224,7 @@ private:
     int Start;
     int WordSize;
     int res;
-    uint8_t *Buffer;
+    std::vector<uint8_t> Data; // copy of the JavaScript buffer: the worker thread never reads JavaScript memory
 
     Promise::Deferred deferred;
 };
