@@ -20,7 +20,7 @@
   "license": "MIT",
   "scripts": {
     "install": "node-gyp-build",
-    "test": "echo \"Error: no test specified\"",
+    "test": "node --test test/client.test.js",
     "build": "prebuildify --napi"
   },
   "repository": {

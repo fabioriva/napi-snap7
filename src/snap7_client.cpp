@@ -1,5 +1,13 @@
 #include "snap7_client.h"
 
+// word lengths known to snap7, but missing in snap7.h
+static const int S7WLChar = 0x03;
+static const int S7WLInt = 0x05;
+static const int S7WLDInt = 0x07;
+
+// An S7 address is 24 bits long and counts bits: nothing can be read or written beyond 2 MB
+static const int MaxSize = 0x200000;
+
 Napi::Object S7Client::Init(Napi::Env env, Napi::Object exports)
 {
     Napi::Function func =
@@ -38,11 +46,11 @@ Napi::Object S7Client::Init(Napi::Env env, Napi::Object exports)
                         InstanceValue("S7AreaTM", Napi::Number::New(env, S7AreaTM)),
                         InstanceValue("S7WLBit", Napi::Number::New(env, S7WLBit)),
                         InstanceValue("S7WLByte", Napi::Number::New(env, S7WLByte)),
-                        InstanceValue("S7WLChar", Napi::Number::New(env, 0x03)), // not in snap7.h
+                        InstanceValue("S7WLChar", Napi::Number::New(env, S7WLChar)),
                         InstanceValue("S7WLWord", Napi::Number::New(env, S7WLWord)),
-                        InstanceValue("S7WLInt", Napi::Number::New(env, 0x05)),
+                        InstanceValue("S7WLInt", Napi::Number::New(env, S7WLInt)),
                         InstanceValue("S7WLDWord", Napi::Number::New(env, S7WLDWord)),
-                        InstanceValue("S7WLDInt", Napi::Number::New(env, 0x07)),
+                        InstanceValue("S7WLDInt", Napi::Number::New(env, S7WLDInt)),
                         InstanceValue("S7WLReal", Napi::Number::New(env, S7WLReal)),
                         InstanceValue("S7WLCounter", Napi::Number::New(env, S7WLCounter)),
                         InstanceValue("S7WLTimer", Napi::Number::New(env, S7WLTimer)),
@@ -64,30 +72,48 @@ Napi::Object S7Client::Init(Napi::Env env, Napi::Object exports)
 }
 //---------------------------------------------------------------------------
 S7Client::S7Client(const Napi::CallbackInfo &info)
-    : Napi::ObjectWrap<S7Client>(info)
+    : Napi::ObjectWrap<S7Client>(info), Queue(std::make_shared<ClientQueue>())
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    Client = new TS7Client();
 }
 //---------------------------------------------------------------------------
-S7Client::~S7Client()
+int S7Client::RunSync(std::function<int(TS7Client &)> Run)
 {
-    delete Client;
+    return Queue->Busy() ? (int)errCliJobPending : Run(Queue->Client);
+}
+//---------------------------------------------------------------------------
+Napi::Value S7Client::RunAsync(Napi::Env env, Napi::Value callback, JobKind Kind, Operation Run, std::vector<uint8_t> Data)
+{
+    if (callback.IsFunction())
+    {
+        Queue->Add(new CallbackWorker(callback.As<Napi::Function>(), Queue, Kind, Run, std::move(Data)));
+        return env.Undefined();
+    }
+    PromiseWorker *wk = new PromiseWorker(env, Queue, Kind, Run, std::move(Data));
+    Napi::Promise promise = wk->GetPromise();
+    Queue->Add(wk);
+    return promise;
+}
+//---------------------------------------------------------------------------
+Napi::Value S7Client::ReadResult(Napi::Env env, int res, const std::vector<uint8_t> &Data)
+{
+    if (res != 0)
+    {
+        Napi::TypeError::New(env, CliErrorText(res)).ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    return Napi::Buffer<uint8_t>::Copy(env, Data.data(), Data.size());
 }
 //---------------------------------------------------------------------------
 Napi::Value S7Client::Connect(const Napi::CallbackInfo &info)
 {
     // Connect(callback): on the thread pool; Connect(): synchronous, the result code returned
-    if (info.Length() > 0 && info[0].IsFunction())
+    if (info[0].IsFunction())
     {
-        Napi::Function callback = info[0].As<Function>();
-        ConnectCallbackWorker *wk = new ConnectCallbackWorker(callback, Client);
-        wk->Queue();
-        return info.Env().Undefined();
+        return RunAsync(info.Env(), info[0], JobKind::Connect, [](TS7Client &Client, uint8_t *)
+                        { return Client.Connect(); });
     }
-    int res = Client->Connect();
+    int res = RunSync([](TS7Client &Client)
+                      { return Client.Connect(); });
     return Napi::Number::New(info.Env(), res);
 }
 //---------------------------------------------------------------------------
@@ -107,30 +133,35 @@ Napi::Value S7Client::ConnectTo(const Napi::CallbackInfo &info)
         return env.Null();
     }
 
-    // const char *RemAddress = info[0].As<Napi::String>().Utf8Value().c_str(); // not for windows!
-    std::string str = info[0].As<Napi::String>().Utf8Value();
-    const char *RemAddress = str.c_str();
+    std::string Address = info[0].As<Napi::String>().Utf8Value();
     int Rack = info[1].As<Napi::Number>().Int32Value();
     int Slot = info[2].As<Napi::Number>().Int32Value();
 
     // ConnectTo(Address, Rack, Slot, callback): on the thread pool; without callback: synchronous, the result code
     // returned
-    if (info.Length() > 3 && info[3].IsFunction())
+    if (info[3].IsFunction())
     {
-        Napi::Function callback = info[3].As<Function>();
-        ConnectCallbackWorker *wk = new ConnectCallbackWorker(callback, Client, str, Rack, Slot);
-        wk->Queue();
-        return env.Undefined();
+        return RunAsync(env, info[3], JobKind::Connect, [=](TS7Client &Client, uint8_t *)
+                        { return Client.ConnectTo(Address.c_str(), Rack, Slot); });
     }
-
-    int res = Client->ConnectTo(RemAddress, Rack, Slot);
-
+    int res = RunSync([&](TS7Client &Client)
+                      { return Client.ConnectTo(Address.c_str(), Rack, Slot); });
     return Napi::Number::New(env, res);
 }
 //---------------------------------------------------------------------------
+// Never refused: with pending jobs it runs after them, on the thread pool, and 0 means accepted
 Napi::Value S7Client::Disconnect(const Napi::CallbackInfo &info)
 {
-    int res = Client->Disconnect();
+    int res = 0;
+    if (Queue->Busy())
+    {
+        Queue->Add(new ClientWorker(info.Env(), Queue, [](TS7Client &Client, uint8_t *)
+                                    { return Client.Disconnect(); }));
+    }
+    else
+    {
+        res = Queue->Client.Disconnect();
+    }
     return Napi::Number::New(info.Env(), res);
 }
 //---------------------------------------------------------------------------
@@ -154,7 +185,8 @@ Napi::Value S7Client::SetConnectionParams(const Napi::CallbackInfo &info)
     const char *Address = str.c_str();
     int LocalTSAP = info[1].As<Napi::Number>().Uint32Value();
     int RemoteTSAP = info[2].As<Napi::Number>().Uint32Value();
-    int res = Client->SetConnectionParams(Address, LocalTSAP, RemoteTSAP);
+    int res = RunSync([&](TS7Client &Client)
+                      { return Client.SetConnectionParams(Address, LocalTSAP, RemoteTSAP); });
     return Napi::Number::New(env, res);
 }
 //---------------------------------------------------------------------------
@@ -174,241 +206,161 @@ Napi::Value S7Client::SetConnectionType(const Napi::CallbackInfo &info)
     }
 
     word ConnectionType = info[0].As<Napi::Number>().Uint32Value();
-    int res = Client->SetConnectionType(ConnectionType);
+    int res = RunSync([&](TS7Client &Client)
+                      { return Client.SetConnectionType(ConnectionType); });
     return Napi::Number::New(env, res);
 }
 //---------------------------------------------------------------------------
+// Arguments of ReadArea / WriteArea and DBRead / DBWrite, once checked
+struct AreaRequest
+{
+    int Area, DBNumber, Start, Amount, WordLen;
+
+    explicit AreaRequest(const Napi::CallbackInfo &info)
+        : Area(info[0].As<Napi::Number>().Int32Value()),
+          DBNumber(info[1].As<Napi::Number>().Int32Value()),
+          Start(info[2].As<Napi::Number>().Int32Value()),
+          Amount(info[3].As<Napi::Number>().Int32Value()),
+          WordLen(info[4].As<Napi::Number>().Int32Value()) {}
+
+    int Read(TS7Client &Client, uint8_t *Data) const { return Client.ReadArea(Area, DBNumber, Start, Amount, WordLen, Data); }
+    int Write(TS7Client &Client, uint8_t *Data) const { return Client.WriteArea(Area, DBNumber, Start, Amount, WordLen, Data); }
+};
+
+struct DBRequest
+{
+    int DBNumber, Start, Amount;
+
+    explicit DBRequest(const Napi::CallbackInfo &info)
+        : DBNumber(info[0].As<Napi::Number>().Int32Value()),
+          Start(info[1].As<Napi::Number>().Int32Value()),
+          Amount(info[2].As<Napi::Number>().Int32Value()) {}
+
+    int Read(TS7Client &Client, uint8_t *Data) const { return Client.DBRead(DBNumber, Start, Amount, Data); }
+    int Write(TS7Client &Client, uint8_t *Data) const { return Client.DBWrite(DBNumber, Start, Amount, Data); }
+};
+
+static const std::vector<const char *> AreaParameters = {"Area", "DBNumber", "Start", "Amount", "WordLen"};
+static const std::vector<const char *> DBParameters = {"DBNumber", "Start", "WordSize"};
+//---------------------------------------------------------------------------
 Napi::Value S7Client::ReadAreaSync(const Napi::CallbackInfo &info)
 {
-    ParametersCheck(info, 5);
+    if (!CheckParameters(info, AreaParameters, false))
+        return info.Env().Null();
 
-    Napi::Env env = info.Env();
-
-    int Area = info[0].As<Napi::Number>().Int32Value();
-    int DBNumber = info[1].As<Napi::Number>().Int32Value();
-    int Start = info[2].As<Napi::Number>().Int32Value();
-    int Amount = info[3].As<Napi::Number>().Int32Value();
-    int WordLen = info[4].As<Napi::Number>().Int32Value();
-
-    int WordSize = GetWordSize(WordLen);
-    int size = Amount * WordSize;
-    uint8_t *pBuffer = new uint8_t[size];
-
-    int res = Client->ReadArea(Area, DBNumber, Start, Amount, WordLen, pBuffer);
-
+    AreaRequest request(info);
+    size_t Size;
+    int res = CheckedSize(request.Amount, GetWordSize(request.WordLen), Size);
+    std::vector<uint8_t> Data(Size);
     if (res == 0)
-    {
-        Napi::Buffer<uint8_t> data = Napi::Buffer<uint8_t>::Copy(env, pBuffer, size);
-        delete[] pBuffer;
-        return data;
-    }
-    else
-    {
-        delete[] pBuffer;
-        TextString err = CliErrorText(res);
-        Napi::TypeError::New(env, err).ThrowAsJavaScriptException();
-        return env.Null();
-    }
+        res = RunSync([&](TS7Client &Client)
+                      { return request.Read(Client, Data.data()); });
+    return ReadResult(info.Env(), res, Data);
 }
 //---------------------------------------------------------------------------
 Napi::Value S7Client::ReadArea(const Napi::CallbackInfo &info)
 {
-    ParametersCheck(info, 5);
+    if (!CheckParameters(info, AreaParameters, false))
+        return info.Env().Null();
 
-    Napi::Env env = info.Env();
-
-    int Area = info[0].As<Napi::Number>().Int32Value();
-    int DBNumber = info[1].As<Napi::Number>().Int32Value();
-    int Start = info[2].As<Napi::Number>().Int32Value();
-    int Amount = info[3].As<Napi::Number>().Int32Value();
-    int WordLen = info[4].As<Napi::Number>().Int32Value();
-    int WordSize = GetWordSize(WordLen);
-
-    if (info[5].IsFunction())
-    {
-        Napi::Function callback = info[5].As<Function>();
-        ReadAreaCallbackWorker *wk = new ReadAreaCallbackWorker(callback, Client, Area, DBNumber, Start, Amount, WordLen, WordSize);
-        wk->Queue();
-        return env.Undefined();
-    }
-    else
-    {
-        ReadAreaPromiseWorker *wk = new ReadAreaPromiseWorker(env, Client, Area, DBNumber, Start, Amount, WordLen, WordSize);
-        auto promise = wk->GetPromise();
-        wk->Queue();
-        return promise;
-    }
+    AreaRequest request(info);
+    size_t Size;
+    int res = CheckedSize(request.Amount, GetWordSize(request.WordLen), Size);
+    return RunAsync(info.Env(), info[5], JobKind::Read, [=](TS7Client &Client, uint8_t *Data)
+                    { return res != 0 ? res : request.Read(Client, Data); }, std::vector<uint8_t>(Size));
 }
 //---------------------------------------------------------------------------
 Napi::Value S7Client::WriteAreaSync(const Napi::CallbackInfo &info)
 {
-    ParametersCheck(info, 5);
+    if (!CheckParameters(info, AreaParameters, true))
+        return info.Env().Null();
 
-    Napi::Env env = info.Env();
-
-    int Area = info[0].As<Napi::Number>().Int32Value();
-    int DBNumber = info[1].As<Napi::Number>().Int32Value();
-    int Start = info[2].As<Napi::Number>().Int32Value();
-    int Amount = info[3].As<Napi::Number>().Int32Value();
-    int WordLen = info[4].As<Napi::Number>().Int32Value();
-
-    Napi::Uint8Array arr = info[5].As<Napi::Uint8Array>();
-    // size_t length = arr.ElementLength(); // == size
-    // the bytes of the view: a Node.js Buffer may start inside a shared ArrayBuffer
-    uint8_t *Buffer = reinterpret_cast<uint8_t *>(arr.Data());
-
-    int res = Client->WriteArea(Area, DBNumber, Start, Amount, WordLen, Buffer);
-
-    return Napi::Number::New(env, res);
+    AreaRequest request(info);
+    Napi::Uint8Array View = info[5].As<Napi::Uint8Array>();
+    size_t Size;
+    int res = CheckedSize(request.Amount, GetWordSize(request.WordLen), View, Size);
+    if (res == 0)
+        res = RunSync([&](TS7Client &Client)
+                      { return request.Write(Client, View.Data()); });
+    return Napi::Number::New(info.Env(), res);
 }
 //---------------------------------------------------------------------------
 Napi::Value S7Client::WriteArea(const Napi::CallbackInfo &info)
 {
-    ParametersCheck(info, 5);
+    if (!CheckParameters(info, AreaParameters, true))
+        return info.Env().Null();
 
-    Napi::Env env = info.Env();
-
-    int Area = info[0].As<Napi::Number>().Int32Value();
-    int DBNumber = info[1].As<Napi::Number>().Int32Value();
-    int Start = info[2].As<Napi::Number>().Int32Value();
-    int Amount = info[3].As<Napi::Number>().Int32Value();
-    int WordLen = info[4].As<Napi::Number>().Int32Value();
-
-    Napi::Uint8Array arr = info[5].As<Napi::Uint8Array>();
-    // size_t length = arr.ElementLength(); // == size
-    uint8_t *Buffer = reinterpret_cast<uint8_t *>(arr.Data());
-
-    if (info[6].IsFunction())
-    {
-        Napi::Function callback = info[6].As<Function>();
-        WriteAreaCallbackWorker *wk = new WriteAreaCallbackWorker(callback, Client, Area, DBNumber, Start, Amount, WordLen, Buffer, arr.ByteLength());
-        wk->Queue();
-        return env.Undefined();
-    }
-    else
-    {
-        WriteAreaPromiseWorker *wk = new WriteAreaPromiseWorker(env, Client, Area, DBNumber, Start, Amount, WordLen, Buffer, arr.ByteLength());
-        auto promise = wk->GetPromise();
-        wk->Queue();
-        return promise;
-    }
+    AreaRequest request(info);
+    Napi::Uint8Array View = info[5].As<Napi::Uint8Array>();
+    size_t Size;
+    int res = CheckedSize(request.Amount, GetWordSize(request.WordLen), View, Size);
+    return RunAsync(info.Env(), info[6], JobKind::Write, [=](TS7Client &Client, uint8_t *Data)
+                    { return res != 0 ? res : request.Write(Client, Data); }, std::vector<uint8_t>(View.Data(), View.Data() + Size));
 }
 //---------------------------------------------------------------------------
-
 Napi::Value S7Client::DBReadSync(const Napi::CallbackInfo &info)
 {
-    ParametersCheck(info, 3);
+    if (!CheckParameters(info, DBParameters, false))
+        return info.Env().Null();
 
-    Napi::Env env = info.Env();
-
-    int DBNumber = info[0].As<Napi::Number>().Int32Value();
-    int Start = info[1].As<Napi::Number>().Int32Value();
-    int WordSize = info[2].As<Napi::Number>().Int32Value();
-
-    uint8_t *pBuffer = new uint8_t[WordSize];
-
-    int res = Client->DBRead(DBNumber, Start, WordSize, pBuffer);
-
+    DBRequest request(info);
+    size_t Size;
+    int res = CheckedSize(request.Amount, 1, Size);
+    std::vector<uint8_t> Data(Size);
     if (res == 0)
-    {
-        Napi::Buffer<uint8_t> data = Napi::Buffer<uint8_t>::Copy(env, pBuffer, WordSize);
-        delete[] pBuffer;
-        return data;
-    }
-    else
-    {
-        delete[] pBuffer;
-        TextString err = CliErrorText(res);
-        Napi::TypeError::New(env, err).ThrowAsJavaScriptException();
-        return env.Null();
-    }
+        res = RunSync([&](TS7Client &Client)
+                      { return request.Read(Client, Data.data()); });
+    return ReadResult(info.Env(), res, Data);
 }
 //---------------------------------------------------------------------------
 Napi::Value S7Client::DBRead(const Napi::CallbackInfo &info)
 {
-    ParametersCheck(info, 3);
+    if (!CheckParameters(info, DBParameters, false))
+        return info.Env().Null();
 
-    Napi::Env env = info.Env();
-
-    int DBNumber = info[0].As<Napi::Number>().Int32Value();
-    int Start = info[1].As<Napi::Number>().Int32Value();
-    int WordSize = info[2].As<Napi::Number>().Int32Value();
-
-    if (info[3].IsFunction())
-    {
-        Napi::Function callback = info[3].As<Function>();
-        DBReadCallbackWorker *wk = new DBReadCallbackWorker(callback, Client, DBNumber, Start, WordSize);
-        wk->Queue();
-        return env.Undefined();
-    }
-    else
-    {
-        DBReadPromiseWorker *wk = new DBReadPromiseWorker(env, Client, DBNumber, Start, WordSize);
-        auto promise = wk->GetPromise();
-        wk->Queue();
-        return promise;
-    }
+    DBRequest request(info);
+    size_t Size;
+    int res = CheckedSize(request.Amount, 1, Size);
+    return RunAsync(info.Env(), info[3], JobKind::Read, [=](TS7Client &Client, uint8_t *Data)
+                    { return res != 0 ? res : request.Read(Client, Data); }, std::vector<uint8_t>(Size));
 }
 //---------------------------------------------------------------------------
 Napi::Value S7Client::DBWriteSync(const Napi::CallbackInfo &info)
 {
-    ParametersCheck(info, 3);
+    if (!CheckParameters(info, DBParameters, true))
+        return info.Env().Null();
 
-    Napi::Env env = info.Env();
-
-    int DBNumber = info[0].As<Napi::Number>().Int32Value();
-    int Start = info[1].As<Napi::Number>().Int32Value();
-    int WordSize = info[2].As<Napi::Number>().Int32Value();
-
-    Napi::Uint8Array arr = info[3].As<Napi::Uint8Array>();
-    // size_t length = arr.ElementLength(); // == size
-    // the bytes of the view: a Node.js Buffer may start inside a shared ArrayBuffer
-    uint8_t *Buffer = reinterpret_cast<uint8_t *>(arr.Data());
-
-    int res = Client->DBWrite(DBNumber, Start, WordSize, Buffer);
-
-    return Napi::Number::New(env, res);
+    DBRequest request(info);
+    Napi::Uint8Array View = info[3].As<Napi::Uint8Array>();
+    size_t Size;
+    int res = CheckedSize(request.Amount, 1, View, Size);
+    if (res == 0)
+        res = RunSync([&](TS7Client &Client)
+                      { return request.Write(Client, View.Data()); });
+    return Napi::Number::New(info.Env(), res);
 }
 //---------------------------------------------------------------------------
 Napi::Value S7Client::DBWrite(const Napi::CallbackInfo &info)
 {
-    ParametersCheck(info, 3);
+    if (!CheckParameters(info, DBParameters, true))
+        return info.Env().Null();
 
-    Napi::Env env = info.Env();
-
-    int DBNumber = info[0].As<Napi::Number>().Int32Value();
-    int Start = info[1].As<Napi::Number>().Int32Value();
-    int WordSize = info[2].As<Napi::Number>().Int32Value();
-
-    Napi::Uint8Array arr = info[3].As<Napi::Uint8Array>();
-    // size_t length = arr.ElementLength(); // == size
-    uint8_t *Buffer = reinterpret_cast<uint8_t *>(arr.Data());
-
-    if (info[4].IsFunction())
-    {
-        Napi::Function callback = info[4].As<Function>();
-        DBWriteCallbackWorker *wk = new DBWriteCallbackWorker(callback, Client, DBNumber, Start, WordSize, Buffer, arr.ByteLength());
-        wk->Queue();
-        return env.Undefined();
-    }
-    else
-    {
-        DBWritePromiseWorker *wk = new DBWritePromiseWorker(env, Client, DBNumber, Start, WordSize, Buffer, arr.ByteLength());
-        auto promise = wk->GetPromise();
-        wk->Queue();
-        return promise;
-    }
+    DBRequest request(info);
+    Napi::Uint8Array View = info[3].As<Napi::Uint8Array>();
+    size_t Size;
+    int res = CheckedSize(request.Amount, 1, View, Size);
+    return RunAsync(info.Env(), info[4], JobKind::Write, [=](TS7Client &Client, uint8_t *Data)
+                    { return res != 0 ? res : request.Write(Client, Data); }, std::vector<uint8_t>(View.Data(), View.Data() + Size));
 }
 //---------------------------------------------------------------------------
-
+// While a job is pending, GetConnected / Connected, GetLastError and ExecTime answer the state before this job
 Napi::Value S7Client::GetConnected(const Napi::CallbackInfo &info)
 {
-    bool connected = Client->Connected();
-    return Napi::Boolean::New(info.Env(), connected);
+    return Napi::Boolean::New(info.Env(), Queue->Connected());
 }
 //---------------------------------------------------------------------------
 // SetParam(ParamNumber, Value) / GetParam(ParamNumber), as node-snap7: RemotePort, PingTimeout, SendTimeout,
-// RecvTimeout, SrcRef, DstRef, SrcTSap, PDURequest. true / the value, false for another parameter or an error.
+// RecvTimeout, SrcRef, DstRef, SrcTSap, PDURequest. true / the value, false for another parameter, an error, or while a job is pending.
 Napi::Value S7Client::SetParam(const Napi::CallbackInfo &info)
 {
     Napi::Env env = info.Env();
@@ -427,7 +379,8 @@ Napi::Value S7Client::SetParam(const Napi::CallbackInfo &info)
     case p_u16_SrcTSap:
     {
         uint16_t value = (uint16_t)info[1].As<Napi::Number>().Uint32Value();
-        res = Client->SetParam(ParamNumber, &value);
+        res = RunSync([&](TS7Client &Client)
+                      { return Client.SetParam(ParamNumber, &value); });
         break;
     }
     case p_i32_PingTimeout:
@@ -436,7 +389,8 @@ Napi::Value S7Client::SetParam(const Napi::CallbackInfo &info)
     case p_i32_PDURequest:
     {
         int32_t value = info[1].As<Napi::Number>().Int32Value();
-        res = Client->SetParam(ParamNumber, &value);
+        res = RunSync([&](TS7Client &Client)
+                      { return Client.SetParam(ParamNumber, &value); });
         break;
     }
     default:
@@ -462,7 +416,8 @@ Napi::Value S7Client::GetParam(const Napi::CallbackInfo &info)
     case p_u16_SrcTSap:
     {
         uint16_t value = 0;
-        if (Client->GetParam(ParamNumber, &value) != 0)
+        if (RunSync([&](TS7Client &Client)
+                    { return Client.GetParam(ParamNumber, &value); }) != 0)
             return Napi::Boolean::New(env, false);
         return Napi::Number::New(env, value);
     }
@@ -472,7 +427,8 @@ Napi::Value S7Client::GetParam(const Napi::CallbackInfo &info)
     case p_i32_PDURequest:
     {
         int32_t value = 0;
-        if (Client->GetParam(ParamNumber, &value) != 0)
+        if (RunSync([&](TS7Client &Client)
+                    { return Client.GetParam(ParamNumber, &value); }) != 0)
             return Napi::Boolean::New(env, false);
         return Napi::Number::New(env, value);
     }
@@ -483,8 +439,7 @@ Napi::Value S7Client::GetParam(const Napi::CallbackInfo &info)
 //---------------------------------------------------------------------------
 Napi::Value S7Client::GetLastError(const Napi::CallbackInfo &info)
 {
-    int res = Client->LastError();
-    return Napi::Number::New(info.Env(), res);
+    return Napi::Number::New(info.Env(), Queue->LastError());
 }
 //---------------------------------------------------------------------------
 Napi::Value S7Client::ErrorText(const Napi::CallbackInfo &info)
@@ -497,79 +452,57 @@ Napi::Value S7Client::ErrorText(const Napi::CallbackInfo &info)
 //---------------------------------------------------------------------------
 Napi::Value S7Client::ExecTime(const Napi::CallbackInfo &info)
 {
-    int time = Client->ExecTime();
-    return Napi::Number::New(info.Env(), time);
+    return Napi::Number::New(info.Env(), Queue->ExecTime());
 }
 //---------------------------------------------------------------------------
-void S7Client::ParametersCheck(const Napi::CallbackInfo &info, int length)
+bool S7Client::CheckParameters(const Napi::CallbackInfo &info, const std::vector<const char *> &Names, bool WithData)
 {
     Napi::Env env = info.Env();
 
-    if (length == 3)
+    if (info.Length() < Names.size())
     {
-        if (info.Length() < length)
+        std::string usage = "Usage: ";
+        for (size_t i = 0; i < Names.size(); i++)
+            usage += (i ? ", " : "") + std::string(Names[i]);
+        Napi::TypeError::New(env, usage).ThrowAsJavaScriptException();
+        return false;
+    }
+    for (size_t i = 0; i < Names.size(); i++)
+    {
+        if (!info[i].IsNumber())
         {
-            Napi::TypeError::New(env, "Usage: DBNumber, Start, WordSize").ThrowAsJavaScriptException();
-            return;
-        }
-        if (!info[0].IsNumber()) // DBNumber
-        {
-            Napi::TypeError::New(env, "DBNumber must be of type integer").ThrowAsJavaScriptException();
-            return;
-        }
-        if (!info[1].IsNumber()) // Start
-        {
-            Napi::TypeError::New(env, "Start must be of type integer").ThrowAsJavaScriptException();
-            return;
-        }
-        if (!info[2].IsNumber()) // WordSize
-        {
-            Napi::TypeError::New(env, "WordSize must be of type integer").ThrowAsJavaScriptException();
-            return;
+            Napi::TypeError::New(env, std::string(Names[i]) + " must be of type integer").ThrowAsJavaScriptException();
+            return false;
         }
     }
-
-    if (length == 5)
+    if (WithData && !(info[Names.size()].IsTypedArray() && info[Names.size()].As<Napi::TypedArray>().TypedArrayType() == napi_uint8_array))
     {
-        if (info.Length() < length)
-        {
-            Napi::TypeError::New(env, "Usage: Area, DBNumber, Start, Amount, WordLen").ThrowAsJavaScriptException();
-            return;
-        }
-        if (!info[0].IsNumber()) // Area
-        {
-            Napi::TypeError::New(env, "Area must be of type integer").ThrowAsJavaScriptException();
-            return;
-        }
-        if (!info[1].IsNumber()) // DBNumber
-        {
-            Napi::TypeError::New(env, "DBNumber must be of type integer").ThrowAsJavaScriptException();
-            return;
-        }
-        if (!info[2].IsNumber()) // Start
-        {
-            Napi::TypeError::New(env, "Start must be of type integer").ThrowAsJavaScriptException();
-            return;
-        }
-        if (!info[3].IsNumber()) // Amount
-        {
-            Napi::TypeError::New(env, "Amount must be of type integer").ThrowAsJavaScriptException();
-            return;
-        }
-        if (!info[4].IsNumber()) // WordLen
-        {
-            Napi::TypeError::New(env, "WordLen must be of type integer").ThrowAsJavaScriptException();
-            return;
-        }
+        Napi::TypeError::New(env, "The data to write must be a Buffer or a Uint8Array").ThrowAsJavaScriptException();
+        return false;
     }
+    return true;
 }
 //---------------------------------------------------------------------------
-void S7Client::ParametersCheck(int DBNumber, int Start, int WordSize)
+int S7Client::CheckedSize(int Amount, int WordSize, size_t &Size)
 {
+    Size = 0;
+    if (WordSize == 0)
+        return errCliInvalidWordLen;
+    if (Amount < 1 || Amount > MaxSize / WordSize)
+        return errCliInvalidParams;
+    Size = (size_t)Amount * WordSize;
+    return 0;
 }
 //---------------------------------------------------------------------------
-void S7Client::ParametersCheck(int Area, int DBNumber, int Start, int Amount, int WordLen)
+int S7Client::CheckedSize(int Amount, int WordSize, const Napi::Uint8Array &View, size_t &Size)
 {
+    int res = CheckedSize(Amount, WordSize, Size);
+    if (res == 0 && View.ByteLength() < Size)
+    {
+        Size = 0;
+        return errCliBufferTooSmall;
+    }
+    return res;
 }
 //---------------------------------------------------------------------------
 int S7Client::GetWordSize(int WordLen)
@@ -578,12 +511,15 @@ int S7Client::GetWordSize(int WordLen)
     {
     case S7WLBit:
     case S7WLByte:
+    case S7WLChar:
         return 1;
     case S7WLWord:
+    case S7WLInt:
     case S7WLCounter:
     case S7WLTimer:
         return 2;
     case S7WLDWord:
+    case S7WLDInt:
     case S7WLReal:
         return 4;
     default:

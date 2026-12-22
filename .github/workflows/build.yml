@@ -1,0 +1,81 @@
+# Builds and tests the prebuilt binaries, packs them, then installs the package on each platform.
+# The artifact "package" is the tarball to publish; the artifacts "prebuilds-*" are the binaries of prebuilds/.
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prebuild:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Debian bullseye: the binaries need glibc 2.28 at most
+          - { platform: linux-x64, os: ubuntu-latest, container: 'node:16-bullseye' }
+          - { platform: linux-arm64, os: ubuntu-24.04-arm, container: 'node:16-bullseye' }
+          - { platform: win32-x64, os: windows-2022 }
+    name: prebuild ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: ${{ !matrix.container }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      - run: npm run build -- --strip
+      - run: npm test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prebuilds-${{ matrix.platform }}
+          path: prebuilds/${{ matrix.platform }}/
+          if-no-files-found: error
+
+  pack:
+    needs: prebuild
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # the binaries just built, not the committed ones
+      - run: rm -r prebuilds
+      - uses: actions/download-artifact@v4
+        with: { name: prebuilds-linux-x64, path: prebuilds/linux-x64 }
+      - uses: actions/download-artifact@v4
+        with: { name: prebuilds-linux-arm64, path: prebuilds/linux-arm64 }
+      - uses: actions/download-artifact@v4
+        with: { name: prebuilds-win32-x64, path: prebuilds/win32-x64 }
+      - run: npm pack --ignore-scripts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: '*.tgz'
+          if-no-files-found: error
+
+  install:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-2022]
+        node: [16, 24]
+    name: install on ${{ matrix.os }}, Node.js ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@v4
+        with: { name: package, path: package }
+      - run: node test/package.js "package/$(ls package)"
+        shell: bash
