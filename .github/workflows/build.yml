@@ -24,15 +24,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - if: ${{ !matrix.container }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
+      # build and test new binaries, not the committed ones
+      - run: rm -r prebuilds
       - run: npm ci --ignore-scripts
       - run: npm run build -- --strip
       - run: npm test
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: prebuilds-${{ matrix.platform }}
           path: prebuilds/${{ matrix.platform }}/
@@ -42,20 +44,19 @@ jobs:
     needs: prebuild
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      # the binaries just built, not the committed ones
       - run: rm -r prebuilds
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: { name: prebuilds-linux-x64, path: prebuilds/linux-x64 }
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: { name: prebuilds-linux-arm64, path: prebuilds/linux-arm64 }
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: { name: prebuilds-win32-x64, path: prebuilds/win32-x64 }
       - run: npm pack --ignore-scripts
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: package
           path: '*.tgz'
@@ -71,11 +72,11 @@ jobs:
     name: install on ${{ matrix.os }}, Node.js ${{ matrix.node }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: { name: package, path: package }
       - run: node test/package.js "package/$(ls package)"
         shell: bash

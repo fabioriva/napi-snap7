@@ -14,14 +14,14 @@
     "node-gyp-build": "^4.3.0"
   },
   "devDependencies": {
-    "prebuildify": "^5.0.0"
+    "prebuildify": "^6.0.1"
   },
   "author": "Fabio Riva <f.riva@sotefin.ch>",
   "license": "MIT",
   "scripts": {
     "install": "node-gyp-build",
     "test": "node --test test/client.test.js",
-    "build": "prebuildify --napi"
+    "build": "prebuildify --napi --name node.napi"
   },
   "repository": {
     "type": "git",
