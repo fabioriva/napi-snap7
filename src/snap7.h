@@ -68,7 +68,6 @@
 // C++ Library
 //---------------------------------------------------------------------------
 #ifdef __cplusplus
-#include <mutex> // NAPI addon
 #include <string>
 #include <time.h>
 
@@ -775,9 +774,6 @@ private:
 public:
    TS7Client();
    ~TS7Client();
-
-   // NAPI addon
-   std::mutex mutex;
 
    // Control functions
    int Connect();
